@@ -1,0 +1,27 @@
+# Dependencies & build artifacts (shipped via GitHub Releases)
+node_modules/
+gemini-local-mcp/node_modules/
+gemini-local-mcp/dist/
+gemini-local-mcp/dist-portable/
+gemini-local-mcp/dist-linux/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Scratch / temporary files & root snapshot zips
+/*.zip
+gemini-local-mcp/probe-ours.bin
+gemini-local-mcp/orch-test.out.txt
+*.log
+
+# Local runtime state / auth
+tokens.json
+device.json
+acp-sessions.json
+state.db
+state.db-wal
+state.db-shm
+.DS_Store
+Thumbs.db

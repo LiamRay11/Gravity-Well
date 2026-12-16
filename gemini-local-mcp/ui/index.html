@@ -1,0 +1,35 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Gravity Well 2.0</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header>
+    <strong>Gravity Well 2.0</strong>
+    <span id="conv" class="muted"></span>
+    <span class="spacer"></span>
+    <span id="status" class="muted">checking…</span>
+    <button id="signin" hidden>Sign in with Google</button>
+    <button id="signout" hidden>Sign out</button>
+    <input id="secret" type="password" placeholder="client secret override (optional)" title="Leave empty to use the bundled secret. Set this if Google rotates it." />
+    <button id="savesecret">Save</button>
+  </header>
+
+  <main>
+    <section id="chat"></section>
+    <section id="logwrap">
+      <div class="muted small">activity</div>
+      <pre id="log"></pre>
+    </section>
+  </main>
+
+  <footer>
+    <textarea id="prompt" rows="3" placeholder="Ask Gemini…  (local MCP tools are available to the model)"></textarea>
+    <button id="send">Send</button>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

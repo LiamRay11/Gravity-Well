@@ -1,0 +1,75 @@
+{
+  "name": "gemini-local-mcp",
+  "productName": "Gravity Well",
+  "version": "2.0.1",
+  "license": "GPL-3.0-only",
+  "private": true,
+  "description": "Gemini (Ultra quota) client with local MCP tools",
+  "author": "local",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder --win portable",
+    "dist:linux": "electron-builder --linux AppImage tar.gz",
+    "acp": "node acp-main.js",
+    "pack": "electron-builder --dir && node build-copy-launcher.js",
+    "test": "node servers/selftest.js && node test-acp.mjs"
+  },
+  "devDependencies": {
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "local.gravity.well",
+    "productName": "Gravity Well",
+    "files": [
+      "**/*",
+      "!**/node_modules/*",
+      "!experiments/**",
+      "!test-*.mjs",
+      "!check-*.mjs",
+      "!check-*.cjs",
+      "!run.*.log",
+      "!show-gui.ps1",
+      "!docs/gui.png",
+      "!dist/**",
+      "!dist-portable/**",
+      "!dist-linux/**"
+    ],
+    "asarUnpack": [
+      "servers/**",
+      "lib/**",
+      "acp-main.js",
+      "config.js",
+      "template/**"
+    ],
+    "win": {
+      "target": [
+        "portable"
+      ],
+      "icon": "build/icon.png",
+      "signAndEditExecutable": false,
+      "extraFiles": [
+        {
+          "from": "packaged-acp.cmd",
+          "to": "acp.cmd"
+        }
+      ]
+    },
+    "linux": {
+      "executableName": "gravity-well",
+      "target": [
+        "AppImage",
+        "tar.gz"
+      ],
+      "icon": "build/icon.png",
+      "category": "Development",
+      "extraFiles": [
+        {
+          "from": "packaged-acp.sh",
+          "to": "acp.sh"
+        }
+      ]
+    }
+  }
+}
