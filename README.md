@@ -12,23 +12,24 @@
 
 - **Neon Hypervisor (`hypervisor`)**: Runs on `4 Neon` (`noChip: true`), delegates all work to custom **Neon-only** subagents (no limit on parallel/sequential subagent count), isolates Robin conversations & `callId`s, enforces inner/outer persistence with a Completion Gate, and keeps T3 Code's UI clean and quiet by default.
 - **Direct Models**: `gemini-neon` (default), `gemini-carbon`, and `gemini-hydrogen`.
-- **Cross-Platform**: Windows x64 and Linux x64 (XDG config dir `~/.config/gemini-local-mcp`, `xdg-open` OAuth browser flow, zero-dependency `acp.sh` launcher).
+- **Cross-Platform**: Windows (`x64` & `arm64`) and Linux (`x64` & `arm64`) with XDG config dir (`~/.config/gemini-local-mcp`), `xdg-open` OAuth browser flow, and zero-dependency `acp.sh` launcher.
 
 ## Prebuilt Releases
 
 Download the latest binaries from [GitHub Releases](https://github.com/LiamRay11/Gravity-Well/releases):
 
-- **Windows x64**: `Gravity Well <version>.exe` (portable)
-- **Linux x64 (GUI)**: `gravity-well-<version>.AppImage`
+- **Windows x64**: `Gravity.Well.<version>.exe` (portable)
+- **Windows ARM64**: `Gravity.Well.<version>-arm64.exe` (portable)
+- **Linux x64 / ARM64 (GUI)**: `gravity-well-<version>.AppImage` / `gravity-well-<version>-arm64.AppImage`
   ```bash
   chmod +x gravity-well-*.AppImage
   ./gravity-well-*.AppImage
   ```
-- **Linux x64 (GUI + T3 Code ACP)**: `gravity-well-<version>-linux-x64.tar.gz`
+- **Linux x64 / ARM64 (GUI + T3 Code ACP)**: `gravity-well-<version>-linux-x64.tar.gz` / `gravity-well-<version>-linux-arm64.tar.gz`
   ```bash
-  tar -xzf gravity-well-*-linux-x64.tar.gz
+  tar -xzf gravity-well-*-linux-*.tar.gz
   # Point T3 Code's custom ACP provider command to:
-  /path/to/gravity-well-<version>/acp.sh
+  /path/to/gravity-well-<version>*/acp.sh
   ```
 
 ## Development & Testing

@@ -33,8 +33,7 @@
       "!show-gui.ps1",
       "!docs/gui.png",
       "!dist/**",
-      "!dist-portable/**",
-      "!dist-linux/**"
+      "!dist-*/**"
     ],
     "asarUnpack": [
       "servers/**",
