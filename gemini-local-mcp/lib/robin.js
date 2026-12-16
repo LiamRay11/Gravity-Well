@@ -8,12 +8,15 @@ const crypto = require("node:crypto");
 const cfg = require("../config");
 const proto = require("./proto");
 const models = require("./models");
-const { ToolHost, toolResult } = require("./tools");
+const { ToolHost, toolResult, fileAttachment } = require("./tools");
 const { sanitize } = require("./device");
 
 const PQ_PATH = "/assistant.mobile.robin.RobinService/ProcessQuery";
 const PRESENCE_PATH = "/assistant.mobile.robin.RobinService/ReportClientPresence";
+const PROCESS_FILE_PATH = "/assistant.mobile.robin.RobinService/ProcessFile";
 const TOOLS_PATH = "/assistant.mobile.robin.notify.GeminiNotifyService/ExecuteRemoteTools";
+const UPLOAD_URL = "https://content-push.googleapis.com/upload";
+const UPLOAD_PUSH_ID = "feeds/mcudyrk2a4khkz";
 
 const TEMPLATE = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "template", "pq.json"), "utf8"));
 const BASE_MSGS = TEMPLATE.messages.map((b) => Buffer.from(b, "base64"));
@@ -341,6 +344,92 @@ class Robin {
     this.auth = auth;
     this.log = log;
     this.tools = new ToolHost(log);
+    this._mediaCache = new Map();
+  }
+
+  async _uploadMedia(token, buf, filename, mimeType) {
+    const form = new FormData();
+    form.append("file", new Blob([buf], { type: mimeType || "application/octet-stream" }), filename || "attachment");
+    const res = await fetch(UPLOAD_URL, {
+      method: "POST",
+      headers: {
+        "Push-ID": UPLOAD_PUSH_ID,
+        authorization: `Bearer ${token}`,
+      },
+      body: form,
+    });
+    const text = (await res.text()).trim();
+    if (!res.ok || !text.includes("/contrib_service/")) {
+      throw new Error(`media upload HTTP ${res.status}: ${text.slice(0, 120)}`);
+    }
+    return text;
+  }
+
+  async _processFile(token, fileAtt) {
+    try {
+      const top = proto.parse(BASE_MSGS[0]);
+      const ctxInner = proto.parse(proto.get(top, 1000).payload);
+      const ctx1 = sanitize(proto.get(ctxInner, 1).payload);
+      const body = Buffer.concat([proto.fld(1, 2, fileAtt), proto.fld(2, 2, ctx1)]);
+      await new Promise((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        const client = http2.connect(`https://${cfg.ROBIN_HOST}:443`);
+        const req = client.request(
+          {
+            ":method": "POST",
+            ":path": PROCESS_FILE_PATH,
+            ":scheme": "https",
+            ":authority": `${cfg.ROBIN_HOST}:443`,
+            "content-type": "application/grpc",
+            te: "trailers",
+            "grpc-encoding": "gzip",
+            "grpc-accept-encoding": "gzip",
+            "user-agent": cfg.USER_AGENT,
+            authorization: `Bearer ${token}`,
+            "grpc-timeout": "30000m",
+          },
+          { endStream: false },
+        );
+        req.on("trailers", () => done());
+        req.on("error", () => {});
+        req.on("close", () => {
+          try { client.close(); } catch {}
+          done();
+        });
+        req.end(frame(body, true));
+        setTimeout(() => {
+          try { req.close(); } catch {}
+          try { client.close(); } catch {}
+          done();
+        }, 10000);
+      });
+    } catch (e) {
+      this.log(`ProcessFile warning: ${e.message}`);
+    }
+  }
+
+  async _attachMedia(token, buf, filename, mimeType) {
+    const hash = crypto.createHash("sha256").update(buf).digest("hex");
+    const cacheKey = `${hash}:${filename}:${mimeType}`;
+    const cached = this._mediaCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < 10 * 60 * 1000) {
+      return cached.att;
+    }
+    const contribPath = await this._uploadMedia(token, buf, filename, mimeType);
+    const att = fileAttachment(contribPath, mimeType, filename);
+    await this._processFile(token, att);
+    this._mediaCache.set(cacheKey, { att, at: Date.now() });
+    if (this._mediaCache.size > 64) {
+      const oldestKey = this._mediaCache.keys().next().value;
+      if (oldestKey) this._mediaCache.delete(oldestKey);
+    }
+    this.log(`[media] uploaded ${filename} (${mimeType}, ${buf.length}B) -> ${contribPath}`);
+    return att;
   }
 
   async _token() {
@@ -529,17 +618,19 @@ class Robin {
       return outQueue.length === 0;
     };
 
-    const runTool = async ({ callId, name, args, argsObj }) => {
+    const attachMedia = (buf, filename, mimeType) => this._attachMedia(token, buf, filename, mimeType);
+
+    const runTool = async ({ callId, reqId = "", name, args, argsObj }) => {
       try {
         this.log(`[tools-pump] start ${name}`);
         if (onToolStart) onToolStart({ callId, name, detail: args, argsObj });
         if (name === "list_mcp") {
-          const msg = await this.tools.listMcp();
+          const msg = await this.tools.listMcp(reqId);
           safeWrite(msg);
           onTool({ callId, name, status: "ok", detail: "servers listed", output: "servers listed" });
         } else if (name === "execute_mcp") {
           if (typeof this.tools.executeMcpWithMeta === "function") {
-            const res = await this.tools.executeMcpWithMeta(args);
+            const res = await this.tools.executeMcpWithMeta(args, { callId: reqId, attachMedia });
             safeWrite(res.buf);
             this.log(`[tools-pump] done ${name} ${res.buf.length}B`);
             onTool({
@@ -552,20 +643,33 @@ class Robin {
               output: res.outputPreview,
             });
           } else {
-            const msg = await this.tools.executeMcp(args);
+            const msg = await this.tools.executeMcp(args, { callId: reqId, attachMedia });
             safeWrite(msg);
             this.log(`[tools-pump] done ${name} ${msg.length}B`);
             onTool({ callId, name, status: "ok", detail: args });
           }
+        } else if (name === "view_file" && typeof this.tools.viewFile === "function") {
+          const res = await this.tools.viewFile(argsObj || {}, { callId: reqId, attachMedia });
+          safeWrite(res.buf);
+          this.log(`[tools-pump] done ${name} ${res.buf.length}B`);
+          onTool({
+            callId,
+            name,
+            tool: "view_file",
+            toolArgs: res.toolArgs,
+            status: res.isError ? "error" : "ok",
+            detail: args,
+            output: res.outputPreview,
+          });
         } else {
-          const msg = toolResult(name, { error: `unsupported client tool: ${name}` });
+          const msg = toolResult(name, { error: `unsupported client tool: ${name}` }, { callId: reqId });
           safeWrite(msg);
           this.log(`[tools-pump] unsupported ${name}`);
           onTool({ callId, name, status: "error", detail: `unsupported client tool: ${name}`, output: `unsupported client tool: ${name}` });
         }
       } catch (e) {
         this.log(`[tools-pump] error ${name}: ${e.message}`);
-        safeWrite(toolResult(name || "execute_mcp", { error: e.message }));
+        safeWrite(toolResult(name || "execute_mcp", { error: e.message }, { callId: reqId }));
         onTool({ callId, name, status: "error", detail: e.message, output: e.message });
       }
     };
@@ -619,14 +723,16 @@ class Robin {
           if (!a) continue;
           const inner = proto.parse(a.payload);
           const nm = proto.get(inner, 1);
+          const idField = proto.get(inner, 2);
           const argsField = proto.get(inner, 3);
           if (nm) {
             reconnects = 0;
             const reqName = nm.payload.toString("utf8");
+            const reqId = idField ? idField.payload.toString("utf8") : "";
             let argsObj = {};
             try { if (argsField) argsObj = proto.decodeEntries(argsField.payload); } catch {}
             this.log(`[tools-rx] ${reqName} args=${JSON.stringify(argsObj).slice(0, 220)}`);
-            queue.push({ callId: `c_${++callSeq}`, name: reqName, args: JSON.stringify(argsObj), argsObj });
+            queue.push({ callId: `c_${++callSeq}`, reqId, name: reqName, args: JSON.stringify(argsObj), argsObj });
           }
         }
         pump();

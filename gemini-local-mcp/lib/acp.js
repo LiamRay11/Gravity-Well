@@ -32,7 +32,7 @@ function extractToolName(ev) {
 }
 
 const SERVER_NAME = "gravity-well";
-const SERVER_VERSION = "2.0.1";
+const SERVER_VERSION = "2.0.2";
 const HOST_OS =
   process.platform === "win32" ? "Windows" : process.platform === "darwin" ? "macOS" : "Linux";
 

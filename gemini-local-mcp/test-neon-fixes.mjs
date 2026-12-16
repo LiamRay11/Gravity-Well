@@ -1347,4 +1347,92 @@ await test("Hypervisor imposes no cap on subagent count (parse, parallel spawn, 
   }
 });
 
+// --- 19. Multimodal image attachments (execute_mcp + view_file), wire-1 doubles, and toolfmt ---
+await test("ToolHost encodes numeric doubles, attaches FileAttachment on read_image & view_file, and views text files", async () => {
+  const { ToolHost, fileAttachment, jsonObject } = require("./lib/tools");
+  const { parseToolEvent } = require("./lib/toolfmt");
+
+  // 1) Verify jsonObject encodes numbers as wire-1 double (no longer null on Robin!)
+  const enc = jsonObject({ bytes: 12345, ratio: 1.5, missing: null, ok: true });
+  const dec = proto.decodeEntries(enc);
+  assert.equal(dec.bytes, 12345, "integer must decode as exact number");
+  assert.equal(dec.ratio, 1.5, "float must decode as exact number");
+  assert.equal(dec.missing, null, "null must decode as null");
+  assert.equal(dec.ok, true);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "glmcp-vision-test-"));
+  const pngPath = path.join(tmpDir, "clay_34.png");
+  const txtPath = path.join(tmpDir, "notes.txt");
+  const tinyPng = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=",
+    "base64",
+  );
+  fs.writeFileSync(pngPath, tinyPng);
+  fs.writeFileSync(txtPath, "alpha\nbeta\ngamma\ndelta\n", "utf8");
+
+  const uploaded = [];
+  const fakeAttach = async (buf, filename, mimeType) => {
+    uploaded.push({ bytes: buf.length, filename, mimeType });
+    return fileAttachment(`/contrib_service/ttl_1d/fake_${uploaded.length}`, mimeType, filename);
+  };
+
+  const host = new ToolHost(() => {});
+  host.servers["local-dev-mcp"].env = { ...host.servers["local-dev-mcp"].env, GLMCP_ROOT: tmpDir };
+  try {
+    // 2) execute_mcp:read_image attaches FileAttachment on field 4 & preserves numeric bytes
+    const mcpRes = await host.executeMcpWithMeta(
+      JSON.stringify({ ServerName: "local-dev-mcp", ToolName: "read_image", Arguments: { path: pngPath } }),
+      { callId: "call_mcp_1", attachMedia: fakeAttach },
+    );
+    assert.equal(mcpRes.isError, false);
+    const mcpFields = proto.parse(mcpRes.buf);
+    assert.equal(proto.get(mcpFields, 1).payload.toString("utf8"), "execute_mcp");
+    assert.equal(proto.get(mcpFields, 2).payload.toString("utf8"), "call_mcp_1");
+    const mcpObj = proto.decodeEntries(proto.get(mcpFields, 3).payload);
+    assert.equal(mcpObj.images[0].bytes, tinyPng.length, "images[0].bytes must be exact numeric length");
+    assert.equal(mcpObj.images[0].attached, true);
+    const mcpAtts = mcpFields.filter((f) => f.num === 4 && f.wire === 2);
+    assert.equal(mcpAtts.length, 1, "must include FileAttachment on field 4");
+    const att1 = proto.parse(mcpAtts[0].payload);
+    assert.equal(proto.get(att1, 2).payload.toString("utf8"), "clay_34.png");
+
+    // 3) view_file on image attaches FileAttachment on field 4 & echoes callId
+    const vfImg = await host.viewFile(
+      { AbsolutePath: pngPath },
+      { callId: "call_vf_img", attachMedia: fakeAttach },
+    );
+    assert.equal(vfImg.isError, false);
+    const vfFields = proto.parse(vfImg.buf);
+    assert.equal(proto.get(vfFields, 1).payload.toString("utf8"), "view_file");
+    assert.equal(proto.get(vfFields, 2).payload.toString("utf8"), "call_vf_img");
+    const vfObj = proto.decodeEntries(proto.get(vfFields, 3).payload);
+    assert.equal(vfObj.bytes, tinyPng.length);
+    assert.equal(vfObj.attached, true);
+    assert.equal(vfFields.filter((f) => f.num === 4 && f.wire === 2).length, 1);
+
+    // 4) view_file on text file honors StartLine / EndLine
+    const vfTxt = await host.viewFile(
+      { AbsolutePath: txtPath, StartLine: 2, EndLine: 3 },
+      { callId: "call_vf_txt", attachMedia: fakeAttach },
+    );
+    assert.equal(vfTxt.isError, false);
+    const vfTxtObj = proto.decodeEntries(proto.get(proto.parse(vfTxt.buf), 3).payload);
+    assert.equal(vfTxtObj.startLine, 2);
+    assert.equal(vfTxtObj.endLine, 3);
+    assert.ok(vfTxtObj.content.includes("2: beta") && vfTxtObj.content.includes("3: gamma"));
+    assert.ok(!vfTxtObj.content.includes("1: alpha"));
+
+    // 5) toolfmt formats view_file and read_image cleanly as kind="read"
+    const fmtVf = parseToolEvent({ name: "view_file", detail: JSON.stringify({ AbsolutePath: pngPath }) });
+    assert.equal(fmtVf.kind, "read");
+    assert.ok(fmtVf.title.includes("clay_34.png"), `unexpected view_file title: ${fmtVf.title}`);
+    const fmtRi = parseToolEvent({ name: "execute_mcp", detail: JSON.stringify({ ToolName: "read_image", Arguments: { path: pngPath } }) });
+    assert.equal(fmtRi.kind, "read");
+    assert.ok(fmtRi.title.includes("clay_34.png"), `unexpected read_image title: ${fmtRi.title}`);
+  } finally {
+    host.closeAll();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 console.log(`\nSummary: ${passed} passed, 0 failed`);

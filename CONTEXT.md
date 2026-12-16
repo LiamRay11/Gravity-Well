@@ -16,8 +16,8 @@ Root: `C:\Users\LiamRay10\.t3\scratch\2026-12-08-build-a-way-to-hook-88c9bc40`
 | `lib/acp.js` | `AcpServer` (JSON-RPC NDJSON), `SessionStore`, turn dispatch, direct Neon loop, and Hypervisor delegation. |
 | `lib/hypervisor.js` | Full Neon Hypervisor↔Neon Subagents autonomous orchestration cycle (intake on `4 Neon` `noChip:true` → strictly delegate to 1+ `neon` subagents in parallel or sequence with no count limit, isolated Robin conversations & bridge tasks → inner subagent retry loop + quiet milestone summaries & namespaced `callId`s → cross-subagent review + Completion Gate → final synthesis). |
 | `lib/toolfmt.js` | Shared tool-event formatter unwrapping `execute_mcp` into human-readable ACP titles (`Read lib/proto.js:80-111`, `Run: node test-neon-fixes.mjs`), ACP `ToolKind`s, and clean unwrapped arguments. |
-| `lib/robin.js` | HTTP/2 gRPC client for `ProcessQuery`, `ReportClientPresence`, `RegisterDevice`, and bidi `ExecuteRemoteTools` tool host. Handles chunking (<=110 chars/part), `@local-dev-mcp` mention routing, continuation frames (`template/pq-continue.json`), and text/thought/plan extraction. |
-| `lib/tools.js` | `ToolHost` serving `list_mcp` / `execute_mcp` to Robin via persistent stdio MCP children (`lib/mcp.js`). Always exposes bundled `local-dev-mcp` (`servers/local.js`) + `gemini-task-bridge` from `~/.gemini/config/mcp_config.json`. |
+| `lib/robin.js` | HTTP/2 gRPC client for `ProcessQuery`, `ReportClientPresence`, `RegisterDevice`, `ProcessFile`, media upload (`content-push.googleapis.com/upload`), and bidi `ExecuteRemoteTools` tool host (`list_mcp`, `execute_mcp`, native `view_file`). Handles chunking (<=110 chars/part), `@local-dev-mcp` mention routing, continuation frames (`template/pq-continue.json`), and text/thought/plan extraction. |
+| `lib/tools.js` | `ToolHost` serving `list_mcp`, `execute_mcp`, and native `view_file` (images/PDFs via multimodal `FileAttachment`, plus text files with `StartLine`/`EndLine`) to Robin via persistent stdio MCP children (`lib/mcp.js`). Always exposes bundled `local-dev-mcp` (`servers/local.js`) + `gemini-task-bridge` from `~/.gemini/config/mcp_config.json`. |
 | `lib/bridge.js` | SQLite (`node:sqlite`) wrapper over `~/.t3/tools/gemini-task-bridge/state.db` (`enqueueTask`, `getTask`, `getTaskEvents`, `failTask`, `cancelTask`, `reopenTask`). |
 | `lib/proto.js` | Raw protobuf encoder/decoder (`parse`, `ser`, `get`, `fld`, `decodeEntries` incl. wire-1 double, wire-5 float, wire-0 null). |
 | `lib/auth.js` | OAuth PKCE loopback sign-in, token storage (`tokens.json`), automatic refresh. |
@@ -42,10 +42,14 @@ Root: `C:\Users\LiamRay10\.t3\scratch\2026-12-08-build-a-way-to-hook-88c9bc40`
 5. **Conversation isolation & boilerplate stripping in Hypervisor**:
    - The Neon Hypervisor keeps its own persistent `supervisorConversationId` / `supervisorUuid` (`noChip: true`, `modeEnum: 3`) separate from each Neon subagent's `conversationId` / `uuid` (`noChip: false`, `modeEnum: 3`, stored in `session.subagents` and mirrored onto `session.conversationId` for default `"neon"`).
    - `stripHarnessBoilerplate()` in `lib/context.js` strips `<t3_code_instructions>`, `<runtime_info>`, and raw multi-KB thread handoffs before sending prompts to the Hypervisor or subagents.
-6. **Tool routing (`lib/tools.js`)**:
+6. **Tool routing & multimodal vision (`lib/tools.js` + `lib/robin.js`)**:
    - `list_mcp` must NOT include `inputSchema` (breaks Robin server-side routing of `execute_mcp`).
    - `destructiveHint` stays `false` unless `GLMCP_DESTRUCTIVE_HINTS=1` (otherwise Robin stalls on a UI confirmation card).
    - Keep `McpStdio` children persistent across calls so `cd` state and `background_job`s survive.
+   - `jsonValue()` MUST encode numbers as protobuf wire-1 8-byte IEEE-754 doubles (`google.protobuf.Value.number_value`, field 2) and `null` as wire-0 field 1 — wire-2 strings cause Robin to drop numbers to `null`.
+   - Echo incoming `call_id` (field 2 of `ExecuteRemoteTools` `2.1`) back in `toolResult()`.
+   - **Multimodal image/PDF delivery**: Upload media bytes via `POST https://content-push.googleapis.com/upload` (`Push-ID: feeds/mcudyrk2a4khkz` + Bearer token) → `/contrib_service/ttl_1d/<id>`, call `RobinService/ProcessFile`, and attach `FileAttachment` (`{ 1: { 1: contribPath, 3: mimeType, 4: 1 }, 2: filename }`) as repeated **field 4** of `ClientToolResult` (`2.1`). Works for both `execute_mcp` (`read_image` / MCP image blocks) and native `client:view_file`.
+   - Default `allowed_roots` in `servers/local.js` includes all mounted drives on Windows (`C:\`, `E:\`, etc.) and `/` on POSIX unless restricted via `GLMCP_ROOT` or `~/.gemini/config/local_mcp_config.json`.
 7. **T3 Code ACP launch & session compaction**:
    - T3 spawns `dist\win-unpacked\node.exe` with `[dist\win-unpacked\resources\app.asar.unpacked\acp-main.js]` (no `.cmd`).
    - `acp-sessions.json` is compacted on write via `compactSessionData()` (`24` turns max, bounded sizes + `contextLedger`).

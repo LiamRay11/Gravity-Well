@@ -2,8 +2,7 @@
 node_modules/
 gemini-local-mcp/node_modules/
 gemini-local-mcp/dist/
-gemini-local-mcp/dist-portable/
-gemini-local-mcp/dist-linux/
+gemini-local-mcp/dist-*/
 
 # Python cache
 __pycache__/

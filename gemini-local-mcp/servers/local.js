@@ -143,7 +143,19 @@ function loadAllowedRoots() {
   }
 
   if (rawRoots.length === 0) {
-    rawRoots.push(os.homedir());
+    if (IS_WIN) {
+      // Allow all mounted local drives (C:\, E:\, etc.) by default unless explicitly
+      // restricted via GLMCP_ROOT or ~/.gemini/config/local_mcp_config.json.
+      for (let code = 65; code <= 90; code++) {
+        const drive = `${String.fromCharCode(code)}:\\`;
+        try {
+          if (fs.existsSync(drive)) rawRoots.push(drive);
+        } catch {}
+      }
+      if (rawRoots.length === 0) rawRoots.push(os.homedir());
+    } else {
+      rawRoots.push("/");
+    }
   }
 
   const seen = new Set();
@@ -2480,7 +2492,7 @@ function toolReadImage(a) {
   }
   if (!st.isFile()) return err(`Not a file: ${abs}`);
 
-  const maxBytes = Math.max(1, Math.min(8_000_000, parseInt(a.max_bytes, 10) || 2_500_000));
+  const maxBytes = Math.max(1, Math.min(20_000_000, parseInt(a.max_bytes, 10) || 10_000_000));
   const maxDim = Math.max(128, Math.min(4096, parseInt(a.max_dimension, 10) || 1600));
 
   // Read up to 64KB header first to validate magic bytes & dimensions even for oversized files

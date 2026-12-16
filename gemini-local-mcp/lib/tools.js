@@ -7,10 +7,26 @@ const path = require("node:path");
 const { fld } = require("./proto");
 const McpStdio = require("./mcp");
 
-// ---------- protobuf JSON-value encoding ----------
+const MIME_EXT = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/webp": "webp",
+  "image/gif": "gif",
+  "image/bmp": "bmp",
+  "image/tiff": "tiff",
+  "application/pdf": "pdf",
+};
+
+// ---------- protobuf JSON-value encoding (google.protobuf.Value / Struct) ----------
 function jsonValue(v) {
+  if (v === null || v === undefined) return fld(1, 0, 0);
   if (typeof v === "string") return fld(3, 2, Buffer.from(v, "utf8"));
-  if (typeof v === "number") return fld(2, 2, Buffer.from(String(v), "utf8"));
+  if (typeof v === "number") {
+    if (!Number.isFinite(v)) return fld(1, 0, 0);
+    const b = Buffer.alloc(8);
+    b.writeDoubleLE(v, 0);
+    return fld(2, 1, b);
+  }
   if (typeof v === "boolean") return fld(4, 0, v ? 1 : 0);
   if (Array.isArray(v)) return fld(6, 2, Buffer.concat(v.map((x) => fld(1, 2, jsonValue(x)))));
   if (v && typeof v === "object") return fld(5, 2, jsonObject(v));
@@ -25,9 +41,62 @@ function jsonObject(obj) {
   );
 }
 
-// {1: tool name, 2: '', 3: <json>}
-function toolResult(name, obj) {
-  return Buffer.concat([fld(1, 2, Buffer.from(name, "utf8")), fld(2, 2, Buffer.alloc(0)), fld(3, 2, jsonObject(obj))]);
+// Robin FileAttachment message (used in ProcessFile field 1 and ExecuteRemoteTools 2.1 field 4):
+//   1: FileInfo { 1: contrib_path, 3: mime_type, 4: 1 }
+//   2: file_name
+function fileAttachment(contribPath, mimeType, filename) {
+  return Buffer.concat([
+    fld(
+      1,
+      2,
+      Buffer.concat([
+        fld(1, 2, Buffer.from(String(contribPath), "utf8")),
+        fld(3, 2, Buffer.from(String(mimeType || "application/octet-stream"), "utf8")),
+        fld(4, 0, 1),
+      ]),
+    ),
+    fld(2, 2, Buffer.from(String(filename || "attachment"), "utf8")),
+  ]);
+}
+
+// {1: tool name, 2: call_id, 3: <Struct>, 4: repeated FileAttachment}
+function toolResult(name, obj, opts = {}) {
+  const callId = String((opts && opts.callId) || "");
+  const attachments = Array.isArray(opts && opts.attachments) ? opts.attachments.filter(Boolean) : [];
+  return Buffer.concat([
+    fld(1, 2, Buffer.from(name, "utf8")),
+    fld(2, 2, Buffer.from(callId, "utf8")),
+    fld(3, 2, jsonObject(obj)),
+    ...attachments.map((att) => fld(4, 2, att)),
+  ]);
+}
+
+function detectMediaMagic(buf) {
+  if (!buf || buf.length < 4) return null;
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 &&
+    buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return "image/jpeg";
+  if (buf.length >= 6) {
+    const g = buf.toString("ascii", 0, 6);
+    if (g === "GIF87a" || g === "GIF89a") return "image/gif";
+  }
+  if (buf.length >= 12 && buf.toString("ascii", 0, 4) === "RIFF" && buf.toString("ascii", 8, 12) === "WEBP") {
+    return "image/webp";
+  }
+  if (buf[0] === 0x42 && buf[1] === 0x4d) return "image/bmp";
+  if (
+    (buf[0] === 0x49 && buf[1] === 0x49 && buf[2] === 0x2a && buf[3] === 0x00) ||
+    (buf[0] === 0x4d && buf[1] === 0x4d && buf[2] === 0x00 && buf[3] === 0x2a)
+  ) {
+    return "image/tiff";
+  }
+  if (buf.length >= 5 && buf.toString("ascii", 0, 5) === "%PDF-") return "application/pdf";
+  return null;
 }
 
 // ---------- MCP server registry ----------
@@ -181,12 +250,172 @@ class ToolHost {
     return servers;
   }
 
-  async listMcp() {
+  async listMcp(callId = "") {
     const servers = await this.describeServers();
-    return toolResult("list_mcp", { servers });
+    return toolResult("list_mcp", { servers }, { callId });
   }
 
-  async executeMcpWithMeta(argsJson) {
+  async viewFile(argsObj = {}, { callId = "", attachMedia = null } = {}) {
+    const rawPath = String(
+      argsObj.AbsolutePath || argsObj.absolute_path || argsObj.path || argsObj.file_path || argsObj.file || "",
+    ).trim();
+    if (!rawPath) {
+      const msg = "AbsolutePath is required for view_file";
+      return {
+        buf: toolResult("view_file", { error: msg }, { callId }),
+        tool: "view_file",
+        toolArgs: argsObj,
+        outputPreview: msg,
+        isError: true,
+      };
+    }
+    const expanded =
+      rawPath === "~"
+        ? os.homedir()
+        : rawPath.startsWith("~/") || rawPath.startsWith("~\\")
+          ? path.join(os.homedir(), rawPath.slice(2))
+          : rawPath;
+    const absPath = path.resolve(expanded);
+    let st;
+    try {
+      st = fs.statSync(absPath);
+    } catch {
+      const msg = `File not found: ${absPath}`;
+      return {
+        buf: toolResult("view_file", { error: msg, path: absPath }, { callId }),
+        tool: "view_file",
+        toolArgs: argsObj,
+        outputPreview: msg,
+        isError: true,
+      };
+    }
+    if (!st.isFile()) {
+      const msg = `Not a regular file: ${absPath}`;
+      return {
+        buf: toolResult("view_file", { error: msg, path: absPath }, { callId }),
+        tool: "view_file",
+        toolArgs: argsObj,
+        outputPreview: msg,
+        isError: true,
+      };
+    }
+
+    // Peek header bytes to detect image/PDF multimodal media vs plain text
+    let head = Buffer.alloc(0);
+    try {
+      const fd = fs.openSync(absPath, "r");
+      try {
+        const len = Math.min(st.size, 64);
+        head = Buffer.alloc(len);
+        fs.readSync(fd, head, 0, len, 0);
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch (e) {
+      const msg = `Failed to read file: ${e.message}`;
+      return {
+        buf: toolResult("view_file", { error: msg, path: absPath }, { callId }),
+        tool: "view_file",
+        toolArgs: argsObj,
+        outputPreview: msg,
+        isError: true,
+      };
+    }
+
+    const mediaMime = detectMediaMagic(head);
+    if (mediaMime) {
+      const maxMediaBytes = 20_000_000;
+      if (st.size > maxMediaBytes) {
+        const msg = `Media file exceeds ${maxMediaBytes} byte limit (${st.size} bytes): ${absPath}`;
+        return {
+          buf: toolResult("view_file", { error: msg, path: absPath, mimeType: mediaMime, bytes: st.size }, { callId }),
+          tool: "view_file",
+          toolArgs: argsObj,
+          outputPreview: msg,
+          isError: true,
+        };
+      }
+      const dataBuf = fs.readFileSync(absPath);
+      const filename = path.basename(absPath);
+      const attachments = [];
+      let uploadError = null;
+      if (typeof attachMedia === "function") {
+        try {
+          const att = await attachMedia(dataBuf, filename, mediaMime);
+          if (att) attachments.push(att);
+        } catch (e) {
+          uploadError = e.message || String(e);
+          this.log(`view_file media upload failed (${filename}): ${uploadError}`);
+        }
+      }
+      const attached = attachments.length > 0;
+      const summary = attached
+        ? `Attached ${mediaMime} (${dataBuf.length} bytes): ${filename}`
+        : `Read ${mediaMime} (${dataBuf.length} bytes) without media attachment${uploadError ? ` (${uploadError})` : ""}: ${filename}`;
+      this.log(`view_file ${filename} (${mediaMime}, ${dataBuf.length}B, attached=${attached})`);
+      return {
+        buf: toolResult(
+          "view_file",
+          {
+            path: absPath,
+            filename,
+            mimeType: mediaMime,
+            bytes: dataBuf.length,
+            attached,
+            output: summary,
+            ...(uploadError ? { uploadError } : {}),
+          },
+          { callId, attachments },
+        ),
+        tool: "view_file",
+        toolArgs: argsObj,
+        outputPreview: summary,
+        isError: false,
+      };
+    }
+
+    // Plain text / source code view_file with optional 1-indexed StartLine / EndLine
+    try {
+      const rawText = fs.readFileSync(absPath, "utf8");
+      const allLines = rawText.split(/\r?\n/);
+      const totalLines = allLines.length;
+      const reqStart = Number(argsObj.StartLine ?? argsObj.start_line ?? 1);
+      const startLine = Number.isFinite(reqStart) && reqStart >= 1 ? Math.floor(reqStart) : 1;
+      const reqEnd = Number(argsObj.EndLine ?? argsObj.end_line ?? Math.min(totalLines, startLine + 399));
+      const endLine = Number.isFinite(reqEnd) && reqEnd >= startLine ? Math.min(totalLines, Math.floor(reqEnd)) : Math.min(totalLines, startLine + 399);
+      let slice = allLines
+        .slice(startLine - 1, endLine)
+        .map((line, i) => `${startLine + i}: ${line}`)
+        .join("\n");
+      const truncated = endLine < totalLines || slice.length > 60000;
+      if (slice.length > 60000) slice = slice.slice(0, 60000) + "\n... [truncated]";
+      const header = `File: ${absPath} (lines ${startLine}-${endLine} of ${totalLines})`;
+      const output = `${header}\n${slice}`;
+      this.log(`view_file ${path.basename(absPath)} lines ${startLine}-${endLine}/${totalLines}`);
+      return {
+        buf: toolResult(
+          "view_file",
+          { path: absPath, startLine, endLine, totalLines, truncated, content: output },
+          { callId },
+        ),
+        tool: "view_file",
+        toolArgs: argsObj,
+        outputPreview: output.slice(0, 1500),
+        isError: false,
+      };
+    } catch (e) {
+      const msg = `Failed to read text file: ${e.message}`;
+      return {
+        buf: toolResult("view_file", { error: msg, path: absPath }, { callId }),
+        tool: "view_file",
+        toolArgs: argsObj,
+        outputPreview: msg,
+        isError: true,
+      };
+    }
+  }
+
+  async executeMcpWithMeta(argsJson, { callId = "", attachMedia = null } = {}) {
     let a = {};
     try {
       a = typeof argsJson === "string" ? JSON.parse(argsJson || "{}") : (argsJson || {});
@@ -195,7 +424,7 @@ class ToolHost {
     const toolArgs = a.Arguments || a.arguments || a.args || a.input || a.params || {};
     if (!tool) {
       return {
-        buf: toolResult("execute_mcp", { error: "no tool name in request", raw: argsJson || "" }),
+        buf: toolResult("execute_mcp", { error: "no tool name in request", raw: argsJson || "" }, { callId }),
         server: null,
         tool: "execute_mcp",
         toolArgs,
@@ -225,21 +454,51 @@ class ToolHost {
       }
       const imageBlocks = raw.content.filter((b) => b && b.type === "image");
       if (imageBlocks.length > 0) {
-        const images = imageBlocks.map((b) => ({
-          type: "image",
-          mimeType: b.mimeType || "application/octet-stream",
-          bytes: Buffer.from(b.data || "", "base64").length,
-        }));
+        const attachments = [];
+        const images = [];
+        const srcPath = toolArgs && (toolArgs.path || toolArgs.file_path || toolArgs.file);
+        for (let idx = 0; idx < imageBlocks.length; idx++) {
+          const b = imageBlocks[idx];
+          const mimeType = b.mimeType || "image/png";
+          const imgBuf = Buffer.from(b.data || "", "base64");
+          const ext = MIME_EXT[mimeType] || "png";
+          const filename =
+            imageBlocks.length === 1 && srcPath
+              ? path.basename(String(srcPath))
+              : `image_${idx + 1}.${ext}`;
+          let attached = false;
+          let uploadError = null;
+          if (typeof attachMedia === "function" && imgBuf.length > 0) {
+            try {
+              const att = await attachMedia(imgBuf, filename, mimeType);
+              if (att) {
+                attachments.push(att);
+                attached = true;
+              }
+            } catch (e) {
+              uploadError = e.message || String(e);
+              this.log(`tool ${server}:${tool} image upload failed (${filename}): ${uploadError}`);
+            }
+          }
+          images.push({
+            type: "image",
+            mimeType,
+            bytes: imgBuf.length,
+            filename,
+            attached,
+            ...(uploadError ? { uploadError } : {}),
+          });
+        }
         const textParts = raw.content
           .filter((b) => b && b.type === "text" && b.text)
           .map((b) => b.text);
         const summaryNote = `Returned ${images.length} image block(s): ${images
-          .map((i) => `${i.mimeType} (${i.bytes} bytes)`)
+          .map((i) => `${i.mimeType} (${i.bytes} bytes${i.attached ? ", attached" : ""})`)
           .join(", ")}.`;
         const output = textParts.length > 0 ? `${textParts.join("\n")}\n${summaryNote}` : summaryNote;
-        this.log(`tool ${server}:${tool} ok (${images.length} image block(s))`);
+        this.log(`tool ${server}:${tool} ok (${images.length} image block(s), attached=${attachments.length})`);
         return {
-          buf: toolResult("execute_mcp", { server, tool, output, images }),
+          buf: toolResult("execute_mcp", { server, tool, output, images }, { callId, attachments }),
           server,
           tool,
           toolArgs,
@@ -251,7 +510,7 @@ class ToolHost {
       if (raw.isError) {
         this.log(`tool ${server}:${tool} returned isError (${text.length} chars)`);
         return {
-          buf: toolResult("execute_mcp", { server, tool, error: text || "tool returned error", output: text, isError: true }),
+          buf: toolResult("execute_mcp", { server, tool, error: text || "tool returned error", output: text, isError: true }, { callId }),
           server,
           tool,
           toolArgs,
@@ -261,7 +520,7 @@ class ToolHost {
       }
       this.log(`tool ${server}:${tool} ok (${text.length} chars)`);
       return {
-        buf: toolResult("execute_mcp", { server, tool, output: text }),
+        buf: toolResult("execute_mcp", { server, tool, output: text }, { callId }),
         server,
         tool,
         toolArgs,
@@ -271,7 +530,7 @@ class ToolHost {
     } catch (e) {
       this.log(`tool ${server}:${tool} failed: ${e.message}`);
       return {
-        buf: toolResult("execute_mcp", { error: e.message, server, tool }),
+        buf: toolResult("execute_mcp", { error: e.message, server, tool }, { callId }),
         server,
         tool,
         toolArgs,
@@ -281,8 +540,8 @@ class ToolHost {
     }
   }
 
-  async executeMcp(argsJson) {
-    const res = await this.executeMcpWithMeta(argsJson);
+  async executeMcp(argsJson, opts) {
+    const res = await this.executeMcpWithMeta(argsJson, opts);
     return res.buf;
   }
 
@@ -292,4 +551,4 @@ class ToolHost {
   }
 }
 
-module.exports = { ToolHost, toolResult, jsonObject, jsonValue, loadServerConfig };
+module.exports = { ToolHost, toolResult, fileAttachment, jsonObject, jsonValue, loadServerConfig, detectMediaMagic };
