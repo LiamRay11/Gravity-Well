@@ -2051,8 +2051,20 @@ if ($items.Count -eq 0) { "[]" } else { $items | ConvertTo-Json -Compress }
         }
       }
     } else {
-      const res = await runSubprocess("ps", ["-eo", "pid,comm,pcpu,rss"], { timeoutSec: 10 });
-      return ok(res.stdout || res.stderr || "No processes.");
+      const res = await runSubprocess("ps", ["-eo", "pid=,pcpu=,rss=,comm="], { timeoutSec: 10 });
+      if (res.exitCode !== 0 && !res.stdout) {
+        return err(`Failed to enumerate processes: ${res.stderr || "unknown error"}`);
+      }
+      for (const line of (res.stdout || "").split(/\r?\n/)) {
+        const m = line.trim().match(/^(\d+)\s+([0-9.]+)\s+(\d+)\s+(.+)$/);
+        if (!m) continue;
+        procs.push({
+          pid: Number(m[1]),
+          cpu: Number(m[2]) || 0,
+          ws: (Number(m[3]) || 0) * 1024,
+          name: path.basename(m[4].trim()),
+        });
+      }
     }
 
     if (subFilter) {
