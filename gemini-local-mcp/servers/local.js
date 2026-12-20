@@ -1945,6 +1945,25 @@ if ($items.Count -eq 0) { "[]" } else { $items | ConvertTo-Json -Compress }
           return err(`Failed to parse port list: ${e.message}`);
         }
       }
+    } else if (process.platform === "darwin") {
+      try {
+        const res = await runSubprocess("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-iUDP"], { timeoutSec: 10 });
+        const lines = (res.stdout || "").split(/\r?\n/).slice(1);
+        for (const line of lines) {
+          const m = line.match(/^(\S+)\s+(\d+)\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(TCP|UDP)\s+([^\s]+)(?:\s+\(LISTEN\))?/i);
+          if (!m) continue;
+          const [, proc, pidStr, proto, endpoint] = m;
+          const idx = endpoint.lastIndexOf(":");
+          if (idx < 0) continue;
+          const addr = endpoint.slice(0, idx).replace(/^\[|\]$/g, "");
+          const port = Number(endpoint.slice(idx + 1));
+          if (!Number.isFinite(port)) continue;
+          rows.push({ proto: proto.toUpperCase(), addr, port, pid: Number(pidStr) || 0, proc });
+        }
+      } catch {
+        const res = await runSubprocess("netstat", ["-an", "-p", "tcp"], { timeoutSec: 10 });
+        return ok(res.stdout || res.stderr || "No listening ports.");
+      }
     } else {
       const res = await runSubprocess("ss", ["-tulnp"], { timeoutSec: 10 });
       return ok(res.stdout || res.stderr || "No listening ports.");
