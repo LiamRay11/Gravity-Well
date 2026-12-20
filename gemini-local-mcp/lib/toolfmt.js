@@ -113,6 +113,10 @@ function parseToolEvent(ev) {
     const act = toolArgs.action || "manage";
     const target = shortPath(toolArgs.path || toolArgs.src || toolArgs.target);
     title = target ? `${act} ${target}` : `manage_path (${act})`;
+  } else if (lower === "delegate_task") {
+    const titleArg = clip(toolArgs.title || toolArgs.role || "subagent", 52);
+    const mdl = toolArgs.target && toolArgs.target.model ? ` (${toolArgs.target.model})` : "";
+    title = `Delegate: ${titleArg}${mdl}`;
   } else if (lower === "t3_claim_task") {
     title = "Claim task";
   } else if (lower === "t3_report_progress") {

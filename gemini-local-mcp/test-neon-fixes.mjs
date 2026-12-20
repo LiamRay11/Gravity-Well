@@ -1435,4 +1435,324 @@ await test("ToolHost encodes numeric doubles, attaches FileAttachment on read_im
   }
 });
 
+// --- 20. T3McpClient Streamable HTTP client (JSON + SSE, session headers, config extraction) ---
+await test("T3McpClient speaks Streamable HTTP MCP (JSON & SSE) and extracts session configs", async () => {
+  const http = require("node:http");
+  const { T3McpClient, extractT3McpConfig } = require("./lib/t3mcp");
+
+  // Config extraction from ACP stdio bridge descriptor and HTTP descriptor
+  const cfgFromStdio = extractT3McpConfig(
+    [
+      {
+        name: "t3-code",
+        command: "t3.exe",
+        args: ["acp-mcp-bridge"],
+        env: [
+          { name: "T3_ACP_MCP_ENDPOINT", value: "http://127.0.0.1:9999/mcp" },
+          { name: "T3_ACP_MCP_AUTHORIZATION", value: "Bearer tok-stdio" },
+        ],
+      },
+    ],
+    {},
+  );
+  assert.deepEqual(cfgFromStdio, { endpoint: "http://127.0.0.1:9999/mcp", authorization: "Bearer tok-stdio" });
+
+  const cfgFromHttp = extractT3McpConfig(
+    [{ type: "http", name: "t3-code", url: "http://127.0.0.1:9998/mcp", headers: [{ name: "Authorization", value: "Bearer tok-http" }] }],
+    {},
+  );
+  assert.deepEqual(cfgFromHttp, { endpoint: "http://127.0.0.1:9998/mcp", authorization: "Bearer tok-http" });
+
+  // Live local mock Streamable HTTP MCP server (tests both JSON and text/event-stream responses)
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      assert.equal(req.headers.authorization, "Bearer secret-t3");
+      const msg = JSON.parse(body);
+      seen.push({ method: msg.method, tool: msg.params && msg.params.name, sid: req.headers["mcp-session-id"] || null });
+      if (msg.method === "initialize") {
+        res.writeHead(200, { "content-type": "application/json", "mcp-session-id": "mcp_ses_1" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-03-26", serverInfo: { name: "t3-mock" } } }));
+        return;
+      }
+      if (msg.method === "notifications/initialized") {
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+      if (msg.method === "tools/call" && msg.params.name === "orchestrator_capabilities") {
+        res.writeHead(200, { "content-type": "text/event-stream", "mcp-session-id": "mcp_ses_1" });
+        const payload = {
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            structuredContent: {
+              inheritedProviderInstanceId: "gemini-task-mode",
+              providers: [{ providerInstanceId: "gemini-task-mode", canRunChildTask: true, models: [{ id: "gemini-neon" }, { id: "gemini-carbon" }] }],
+            },
+            content: [{ type: "text", text: "{}" }],
+          },
+        };
+        res.end(`event: message\ndata: ${JSON.stringify(payload)}\n\n`);
+        return;
+      }
+      if (msg.method === "tools/call" && msg.params.name === "delegate_task") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              structuredContent: {
+                taskId: "dt_101",
+                childThreadId: "thr_101",
+                link: "[Child 101](t3://thread/thr_101)",
+                status: "running",
+                workState: "working",
+              },
+              content: [],
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    const port = server.address().port;
+    const client = new T3McpClient({ endpoint: `http://127.0.0.1:${port}/mcp`, authorization: "Bearer secret-t3" });
+    const caps = await client.getCapabilities();
+    assert.equal(caps.inheritedProviderInstanceId, "gemini-task-mode");
+    const del = await client.delegateTask({ task: "Audit parser", title: "Audit", role: "research" });
+    assert.equal(del.taskId, "dt_101");
+    assert.equal(del.link, "[Child 101](t3://thread/thr_101)");
+    assert.equal(seen[2].sid, "mcp_ses_1", "must propagate mcp-session-id header after initialize");
+  } finally {
+    server.close();
+  }
+});
+
+// --- 21. Ultracode mode for Carbon & Neon via T3 delegate_task (parallel waves, barrier, review, cancel, direct fallback) ---
+await test("Ultracode mode orchestrates Carbon & Neon via T3 delegate_task with reactive wakeups, review waves, and recursion guard", async () => {
+  const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), "glmcp-ultracode-"));
+  const delegatedCalls = [];
+  const statusCalls = [];
+  const cancelCalls = [];
+
+  const mockT3Mcp = {
+    isAvailable: () => true,
+    async getCapabilities() {
+      return {
+        inheritedProviderInstanceId: "gemini-task-mode",
+        inheritedModel: "gemini-carbon",
+        providers: [
+          {
+            providerInstanceId: "gemini-task-mode",
+            displayName: "Gravity Well",
+            canRunChildTask: true,
+            models: [{ id: "gemini-neon" }, { id: "gemini-carbon" }],
+          },
+        ],
+      };
+    },
+    async delegateTask(args) {
+      const idx = delegatedCalls.length + 1;
+      delegatedCalls.push(args);
+      return {
+        taskId: `dt_${idx}`,
+        childThreadId: `thr_${idx}`,
+        link: `[${args.title}](t3://thread/thr_${idx})`,
+        status: "running",
+        workState: "working",
+      };
+    },
+    async getTaskStatus(taskId) {
+      statusCalls.push(taskId);
+      return {
+        taskId,
+        status: "completed",
+        workState: "result_available",
+        summary: `Full overflow result for ${taskId}: all parser tests pass.`,
+      };
+    },
+    async cancelTask(taskId, reason) {
+      cancelCalls.push({ taskId, reason });
+      return { taskId, status: "cancel_requested" };
+    },
+  };
+
+  let robinTurn = 0;
+  const orchestratorCalls = [];
+  class UltracodeMockRobin {
+    async chat(prompt, _onEvent = {}, opts = {}) {
+      orchestratorCalls.push({ modeId: opts.modeId, modeEnum: opts.modeEnum, noChip: opts.noChip, prompt });
+      robinTurn++;
+      // Turn 1: Carbon Ultracode intake -> delegate 2 parallel subagents (Carbon + Neon)
+      if (robinTurn === 1) {
+        return {
+          text: [
+            "DECISION: delegate",
+            "PLAN: Split parser refactor and test audit into 2 parallel subagents.",
+            "SUBAGENTS:",
+            "```json",
+            JSON.stringify([
+              { id: "impl-parser", title: "Refactor parser", role: "implementation", model: "carbon", isolation: "worktree", prompt: "Refactor parser module." },
+              { id: "audit-tests", title: "Audit test coverage", role: "research", model: "neon", isolation: "shared", prompt: "Audit all test files." },
+            ]),
+            "```",
+          ].join("\n"),
+          conversationId: "c_uc_carbon",
+          uuid: "U-UC-1",
+        };
+      }
+      // Turn 2: Wave 1 review -> launch Wave 2 independent review subagent
+      if (robinTurn === 2) {
+        assert.ok(prompt.includes("Refactor parser"), "review must include child 1");
+        assert.ok(prompt.includes("Full overflow result for dt_2"), "review must include task_status overflow summary for child 2");
+        return {
+          text: [
+            "DECISION: delegate",
+            "PLAN: Run independent verification review on the refactored parser.",
+            "SUBAGENTS:",
+            "```json",
+            JSON.stringify([
+              { id: "verify-review", title: "Independent review", role: "review", model: "neon", isolation: "shared", prompt: "Review parser diff and tests." },
+            ]),
+            "```",
+          ].join("\n"),
+          conversationId: "c_uc_carbon",
+          uuid: "U-UC-1",
+        };
+      }
+      // Turn 3: Wave 2 review -> done with final synthesis
+      if (robinTurn === 3) {
+        assert.ok(prompt.includes("Independent review"), "Wave 2 review must include child 3");
+        return {
+          text: "DECISION: done\nRESPONSE:\n## Ultracode Complete\n\nRefactored parser via [Refactor parser](t3://thread/thr_1) and verified cleanly.",
+          conversationId: "c_uc_carbon",
+          uuid: "U-UC-1",
+        };
+      }
+      // Turn 4 (Neon /ultracode trivial direct test)
+      if (robinTurn === 4) {
+        return {
+          text: "DECISION: direct\nPLAN: Simple 1-line question, no subagents needed.",
+          conversationId: "c_uc_neon_direct",
+          uuid: "U-UC-2",
+        };
+      }
+      // Direct fallback execution answer
+      return { text: "Direct Neon answer: 42.", conversationId: "c_neon_direct", uuid: "U-ND", toolCalls: 0 };
+    }
+  }
+
+  try {
+    const srv = new AcpServer({
+      auth: { getToken: async () => "fake" },
+      Robin: UltracodeMockRobin,
+      dataDir: tmpData,
+      log: () => {},
+      t3McpClient: mockT3Mcp,
+    });
+    const events = [];
+    srv.out = (obj) => events.push(obj);
+
+    // 1) Create session on gemini-carbon and toggle ultracode=true via session/set_config_option
+    srv.handle({ id: 1, method: "session/new", params: { cwd: process.cwd(), modelId: "gemini-carbon" } });
+    const newReply = events.find((e) => e.id === 1);
+    const sid = newReply.result.sessionId;
+    const ucOptInit = newReply.result.configOptions.find((o) => o.id === "ultracode");
+    assert.equal(ucOptInit && ucOptInit.type, "boolean", "ultracode configOption must be boolean");
+    assert.equal(ucOptInit && ucOptInit.currentValue, false);
+
+    srv.handle({ id: 2, method: "session/set_config_option", params: { sessionId: sid, configId: "ultracode", type: "boolean", value: true } });
+    const cfgReply = events.find((e) => e.id === 2);
+    assert.equal(cfgReply.result.configOptions.find((o) => o.id === "ultracode").currentValue, true);
+
+    // 2) Turn 1: User starts Ultracode on Carbon -> delegates 2 T3 tasks in parallel and yields end_turn
+    await srv.prompt(3, { sessionId: sid, prompt: [{ type: "text", text: "Refactor the parser and audit all test coverage" }] });
+    assert.equal(orchestratorCalls[0].modeEnum, 8, "Carbon Ultracode intake must run on Carbon modeEnum=8");
+    assert.equal(orchestratorCalls[0].noChip, true);
+    assert.equal(delegatedCalls.length, 2, "Wave 1 must launch 2 parallel T3 delegate_task calls");
+    assert.equal(delegatedCalls[0].mode, "async", "Ultracode must delegate asynchronously (no polling)");
+    assert.equal(delegatedCalls[0].isolation, "worktree");
+    assert.equal(delegatedCalls[0].target.model, "gemini-carbon");
+    assert.equal(delegatedCalls[1].target.model, "gemini-neon");
+    assert.ok(
+      delegatedCalls.every((d) => d.target.options.some((o) => o.id === "ultracode" && o.value === false)),
+      "every delegated child must explicitly disable ultracode to prevent recursion",
+    );
+    assert.equal(srv.store.get(sid).ultracodeState.active, true);
+
+    // 3) Turn 2: Partial wakeup (only dt_1 finished) -> must NOT review or poll yet!
+    await srv.prompt(4, {
+      sessionId: sid,
+      prompt: [{ type: "text", text: "Delegated task dt_1 (Refactor parser) in child thread thr_1 [completed]:\nParser refactored cleanly." }],
+    });
+    assert.equal(robinTurn, 1, "partial wakeup must wait reactively for remaining sibling without calling orchestrator");
+    assert.equal(statusCalls.length, 0, "must never poll task_status on running tasks");
+
+    // 4) Turn 3: Second wakeup (dt_2 finished with overflow notice) -> fetches task_status ONCE -> launches Wave 2!
+    await srv.prompt(5, {
+      sessionId: sid,
+      prompt: [{ type: "text", text: "Delegated task dt_2 (Audit test coverage) in child thread thr_2 [completed]. Use task_status with taskId dt_2 to read the result." }],
+    });
+    assert.deepEqual(statusCalls, ["dt_2"], "must fetch task_status once for overflow result");
+    assert.equal(delegatedCalls.length, 3, "Wave 2 review must launch 3rd fresh delegate_task");
+    assert.equal(srv.store.get(sid).ultracodeState.wave, 2);
+
+    // 5) Turn 4: Wave 2 wakeup -> final synthesis citing all child thread links verbatim!
+    const preFinalLen = events.length;
+    await srv.prompt(6, {
+      sessionId: sid,
+      prompt: [{ type: "text", text: "Delegated task dt_3 (Independent review) in child thread thr_3 [completed]:\nLGTM, zero defects." }],
+    });
+    assert.equal(srv.store.get(sid).ultracodeState.active, false, "completed Ultracode run must deactivate state");
+    const finalMsg = events
+      .slice(preFinalLen)
+      .filter((e) => e.method === "session/update" && e.params.update.sessionUpdate === "agent_message_chunk" && /^msg_/.test(e.params.update.messageId || ""))
+      .map((e) => e.params.update.content.text)
+      .join("");
+    assert.ok(finalMsg.includes("## Ultracode Complete"), "must emit synthesized response");
+    assert.ok(finalMsg.includes("[Refactor parser](t3://thread/thr_1)"), "must preserve child 1 link");
+    assert.ok(finalMsg.includes("[Audit test coverage](t3://thread/thr_2)"), "must append missing child 2 link verbatim");
+    assert.ok(finalMsg.includes("[Independent review](t3://thread/thr_3)"), "must append missing child 3 link verbatim");
+
+    // 6) /ultracode on gemini-neon with DECISION: direct falls through cleanly to direct Neon without delegating
+    srv.handle({ id: 7, method: "session/new", params: { cwd: process.cwd(), modelId: "gemini-neon" } });
+    const sidNeon = events.find((e) => e.id === 7).result.sessionId;
+    const origEnqueue = bridge.enqueueTask;
+    bridge.enqueueTask = () => null;
+    try {
+      await srv.prompt(8, { sessionId: sidNeon, prompt: [{ type: "text", text: "/ultracode what is 6 * 7?" }] });
+    } finally {
+      bridge.enqueueTask = origEnqueue;
+    }
+    assert.equal(orchestratorCalls[3].modeEnum, 3, "Neon /ultracode intake must run on Neon modeEnum=3");
+    assert.equal(delegatedCalls.length, 3, "DECISION: direct must not spawn any delegate_task");
+
+    // 7) session/cancel cancels active delegated tasks
+    srv.store.update(sid, {
+      ultracodeState: {
+        active: true,
+        orchestratorModelId: "gemini-carbon",
+        wave: 1,
+        tasks: { dt_99: { id: "w", taskId: "dt_99", title: "Active child", status: "running", wave: 1 } },
+      },
+    });
+    srv.handle({ id: 9, method: "session/cancel", params: { sessionId: sid } });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(cancelCalls.length, 1);
+    assert.equal(cancelCalls[0].taskId, "dt_99");
+  } finally {
+    fs.rmSync(tmpData, { recursive: true, force: true });
+  }
+});
+
 console.log(`\nSummary: ${passed} passed, 0 failed`);

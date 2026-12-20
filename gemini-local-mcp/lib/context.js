@@ -213,6 +213,60 @@ function compactSessionData(session) {
     }
     session.subagents = kept;
   }
+  if (session.ultracodeState && typeof session.ultracodeState === "object") {
+    const u = session.ultracodeState;
+    const tasks = {};
+    if (u.tasks && typeof u.tasks === "object") {
+      for (const [tid, rec] of Object.entries(u.tasks)) {
+        if (!rec || typeof rec !== "object") continue;
+        tasks[tid] = {
+          id: String(rec.id || tid),
+          taskId: String(rec.taskId || tid),
+          title: trimText(rec.title || tid, 120),
+          role: String(rec.role || "general"),
+          isolation: String(rec.isolation || "shared"),
+          model: String(rec.model || "gemini-neon"),
+          providerInstanceId: String(rec.providerInstanceId || "gemini-task-mode"),
+          childThreadId: rec.childThreadId ? String(rec.childThreadId) : null,
+          link: rec.link ? String(rec.link) : null,
+          status: String(rec.status || "running"),
+          summary: rec.summary ? trimText(rec.summary, 3500) : null,
+          wave: Number(rec.wave || 1),
+          ...(rec.startedAt ? { startedAt: rec.startedAt } : {}),
+          ...(rec.completedAt ? { completedAt: rec.completedAt } : {}),
+        };
+      }
+    }
+    const completedHistory = Array.isArray(u.completedHistory)
+      ? u.completedHistory.slice(-8).map((w) => ({
+          wave: Number(w && w.wave) || 1,
+          tasks: Array.isArray(w && w.tasks)
+            ? w.tasks.map((t) => ({
+                id: String((t && t.id) || ""),
+                title: trimText(t && t.title, 120),
+                status: String((t && t.status) || "completed"),
+                link: t && t.link ? String(t.link) : null,
+                summary: trimText(t && t.summary, 1200),
+              }))
+            : [],
+        }))
+      : [];
+    session.ultracodeState = {
+      active: Boolean(u.active),
+      orchestratorModelId: String(u.orchestratorModelId || "gemini-neon"),
+      userGoal: trimText(u.userGoal, 4000),
+      goalMode: Boolean(u.goalMode),
+      wave: Number(u.wave || 1),
+      maxWaves: Number(u.maxWaves || 8),
+      planSummary: trimText(u.planSummary, 300),
+      orchestratorConvId: u.orchestratorConvId ? String(u.orchestratorConvId) : null,
+      orchestratorUuid: u.orchestratorUuid ? String(u.orchestratorUuid) : null,
+      tasks,
+      completedHistory,
+      pendingSteeringNote: trimText(u.pendingSteeringNote, 1000),
+      ...(u.startedAt ? { startedAt: u.startedAt } : {}),
+    };
+  }
   return session;
 }
 

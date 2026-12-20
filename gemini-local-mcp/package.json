@@ -1,7 +1,7 @@
 {
   "name": "gemini-local-mcp",
   "productName": "Gravity Well",
-  "version": "2.0.2",
+  "version": "2.0.3",
   "license": "GPL-3.0-only",
   "private": true,
   "description": "Gemini (Ultra quota) client with local MCP tools",
@@ -11,6 +11,7 @@
     "start": "electron .",
     "dist": "electron-builder --win portable",
     "dist:linux": "electron-builder --linux AppImage tar.gz",
+    "dist:mac": "electron-builder --mac dmg zip --arm64",
     "acp": "node acp-main.js",
     "pack": "electron-builder --dir && node build-copy-launcher.js",
     "test": "node servers/selftest.js && node test-acp.mjs"
@@ -63,6 +64,33 @@
       ],
       "icon": "build/icon.png",
       "category": "Development",
+      "extraFiles": [
+        {
+          "from": "packaged-acp.sh",
+          "to": "acp.sh"
+        }
+      ]
+    },
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "icon": "build/icon.png",
+      "identity": null,
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false,
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "arm64"
+          ]
+        }
+      ],
       "extraFiles": [
         {
           "from": "packaged-acp.sh",

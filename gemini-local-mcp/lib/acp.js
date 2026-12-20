@@ -12,6 +12,8 @@ const models = require("./models");
 const bridge = require("./bridge");
 const { compactHistoryEntry, compactSessionData, stripHarnessBoilerplate } = require("./context");
 const { runHypervisorTurn } = require("./hypervisor");
+const { runUltracodeTurn, cancelUltracodeTasks } = require("./ultracode");
+const { T3McpClient } = require("./t3mcp");
 const { parseToolEvent } = require("./toolfmt");
 
 const META_TOOLS = new Set(["list_mcp", "pwd", "t3_claim_task", "t3_report_progress", "t3_check_messages", "t3_wait_for_task"]);
@@ -32,7 +34,7 @@ function extractToolName(ev) {
 }
 
 const SERVER_NAME = "gravity-well";
-const SERVER_VERSION = "2.0.2";
+const SERVER_VERSION = "2.0.3";
 const HOST_OS =
   process.platform === "win32" ? "Windows" : process.platform === "darwin" ? "macOS" : "Linux";
 
@@ -42,6 +44,12 @@ const AVAILABLE_COMMANDS = [
     description:
       "Run this turn as a persistent goal: lock a Goal Contract, keep fixing and verifying until every requirement has fresh evidence, and finish with a Verification Ledger.",
     input: { type: "text", hint: "What should be achieved?" },
+  },
+  {
+    name: "ultracode",
+    description:
+      "Run this turn in Ultracode mode (Neon / Carbon): decompose complex work and delegate parallel subagents via T3 Code delegate_task, then review and synthesize.",
+    input: { type: "text", hint: "What should be built or audited?" },
   },
 ];
 
@@ -103,6 +111,10 @@ class SessionStore {
       subagents: {},
       title: null,
       profile: "standard",
+      ultracode: false,
+      ultracodeConvId: null,
+      ultracodeUuid: null,
+      ultracodeState: null,
       modelId: models.DEFAULT_MODEL_ID,
       history: [],
       contextLedger: [],
@@ -159,7 +171,7 @@ function flattenPrompt(prompt, attachmentsDir) {
 }
 
 class AcpServer {
-  constructor({ auth, Robin, dataDir, log = () => {}, maxRounds = null, maxStallRounds = 4, liveUpdateIntervalMs = 45000, liveHydrogenUpdates = true }) {
+  constructor({ auth, Robin, dataDir, log = () => {}, maxRounds = null, maxStallRounds = 4, liveUpdateIntervalMs = 45000, liveHydrogenUpdates = true, t3McpClient = null, maxUltracodeWaves = 8 }) {
     this.auth = auth;
     this.Robin = Robin;
     this.log = log;
@@ -168,6 +180,9 @@ class AcpServer {
     this.maxStallRounds = maxStallRounds;
     this.liveUpdateIntervalMs = liveUpdateIntervalMs;
     this.liveHydrogenUpdates = liveHydrogenUpdates;
+    this.t3McpClient = t3McpClient;
+    this.maxUltracodeWaves = maxUltracodeWaves;
+    this.t3McpBySession = new Map();
     this.attachmentsDir = path.join(dataDir, "attachments");
     this.store = new SessionStore(dataDir);
     this.robin = new Robin(auth, log);
@@ -195,6 +210,21 @@ class AcpServer {
     };
   }
 
+  _t3mcp(sid) {
+    if (this.t3McpClient) return this.t3McpClient;
+    if (sid && this.t3McpBySession.has(sid)) return this.t3McpBySession.get(sid);
+    if (!this._defaultT3Mcp) {
+      this._defaultT3Mcp = T3McpClient.fromSession(null, process.env, { log: this.log });
+    }
+    return this._defaultT3Mcp;
+  }
+
+  _captureSessionMcp(sid, params) {
+    if (!sid || !params || !Array.isArray(params.mcpServers) || !params.mcpServers.length) return;
+    const client = T3McpClient.fromSession(params.mcpServers, process.env, { log: this.log });
+    if (client) this.t3McpBySession.set(sid, client);
+  }
+
   _configOptions(session) {
     return [
       {
@@ -206,6 +236,14 @@ class AcpServer {
           { value: "standard", name: "Standard" },
           { value: "goal-verified", name: "Goal verified" },
         ],
+      },
+      {
+        id: "ultracode",
+        name: "Ultracode",
+        description:
+          "Multi-agent orchestration via T3 Code delegate_task for Gemini Neon & Gemini Carbon (parallel subagents, independent review & synthesis).",
+        type: "boolean",
+        currentValue: Boolean(session && session.ultracode),
       },
     ];
   }
@@ -244,11 +282,19 @@ class AcpServer {
     if (method === "session/new") {
       const sid = "ses_" + crypto.randomBytes(8).toString("hex");
       const sess = this.store.create(sid, params.cwd);
+      this._captureSessionMcp(sid, params);
       const requested = params.modelId || params.model || (params._meta && params._meta.modelId);
+      const patch = {};
       if (requested) {
         const entry = models.byId(requested);
-        this.store.update(sid, { modelId: entry.id, profile: models.profileFor(requested) });
+        patch.modelId = entry.id;
+        patch.profile = models.profileFor(requested);
       }
+      if (params.ultracode !== undefined || (params._meta && params._meta.ultracode !== undefined)) {
+        const rawUc = params.ultracode !== undefined ? params.ultracode : params._meta.ultracode;
+        patch.ultracode = rawUc === true || String(rawUc).toLowerCase() === "true";
+      }
+      if (Object.keys(patch).length) this.store.update(sid, patch);
       this._emitAvailableCommands(sid);
       reply({ sessionId: sid, models: this._models(this.store.get(sid)), configOptions: this._configOptions(this.store.get(sid)) });
       return;
@@ -259,16 +305,24 @@ class AcpServer {
       if (!sid) return fail(-32602, "Missing sessionId");
       const existing = this.store.get(sid);
       const s = existing ? this.store.update(sid, { cwd: params.cwd || existing.cwd }) : this.store.create(sid, params.cwd);
+      this._captureSessionMcp(sid, params);
       const requestedLoad = params.modelId || params.model || (params._meta && params._meta.modelId);
+      const loadPatch = {};
       if (requestedLoad) {
         const entry = models.byId(requestedLoad);
-        this.store.update(sid, { modelId: entry.id, profile: models.profileFor(requestedLoad) });
+        loadPatch.modelId = entry.id;
+        loadPatch.profile = models.profileFor(requestedLoad);
       }
+      if (params.ultracode !== undefined || (params._meta && params._meta.ultracode !== undefined)) {
+        const rawUc = params.ultracode !== undefined ? params.ultracode : params._meta.ultracode;
+        loadPatch.ultracode = rawUc === true || String(rawUc).toLowerCase() === "true";
+      }
+      if (Object.keys(loadPatch).length) this.store.update(sid, loadPatch);
       for (const turn of s.history || []) {
         if (turn.user) this.update(sid, { sessionUpdate: "user_message_chunk", content: { type: "text", text: turn.user } });
         if (turn.assistant) this.update(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: turn.assistant } });
       }
-      reply({ sessionId: sid, models: this._models(s), configOptions: this._configOptions(this.store.get(sid)) });
+      reply({ sessionId: sid, models: this._models(this.store.get(sid)), configOptions: this._configOptions(this.store.get(sid)) });
       return;
     }
 
@@ -294,12 +348,16 @@ class AcpServer {
 
     if (method === "session/set_config_option") {
       const sid = String(params.sessionId || "").trim();
-      if (params.configId === "model" || params.id === "model") {
+      const cfgId = params.configId || params.id;
+      if (cfgId === "model") {
         const modelId = models.canonical(params.value || "");
         if (sid) this.store.update(sid, { modelId });
-      } else if (params.configId === "profile" || params.id === "profile") {
+      } else if (cfgId === "profile") {
         const profile = params.value === "goal-verified" ? "goal-verified" : "standard";
         if (sid) this.store.update(sid, { profile });
+      } else if (cfgId === "ultracode") {
+        const ultracode = params.value === true || String(params.value).toLowerCase() === "true";
+        if (sid) this.store.update(sid, { ultracode });
       }
       reply({ configOptions: this._configOptions(this.store.get(sid)) });
       return;
@@ -309,6 +367,14 @@ class AcpServer {
       const sid = String(params.sessionId || "");
       const ctl = this.active.get(sid);
       if (ctl) ctl.abort();
+      const sess = sid ? this.store.get(sid) : null;
+      if (sess && sess.ultracodeState && sess.ultracodeState.active) {
+        cancelUltracodeTasks(sess.ultracodeState, this._t3mcp(sid), this.log)
+          .then(() => {
+            try { this.store.update(sid, { ultracodeState: sess.ultracodeState }); } catch {}
+          })
+          .catch(() => {});
+      }
       reply({});
       return;
     }
@@ -538,12 +604,105 @@ class AcpServer {
     const sessionHash = crypto.createHash("sha256").update(sid).digest("hex").slice(0, 10);
     let taskText = text;
     let goalMode = s.profile === "goal-verified" || models.profileFor(s.modelId) === "goal-verified";
-    const goalMatch = taskText.match(/^\s*\/goal\b[ \t]*/i);
-    if (goalMatch) {
-      taskText = taskText.slice(goalMatch[0].length).trim();
-      goalMode = true;
-      if (!taskText) {
-        return this.out({ jsonrpc: "2.0", id: reqId, error: { code: -32602, message: "Usage: /goal <what should be achieved>" } });
+    let ultracodeCommand = false;
+    // Allow /goal and /ultracode in either order at the start of a prompt
+    for (let i = 0; i < 2; i++) {
+      const gm = taskText.match(/^\s*\/goal\b[ \t]*/i);
+      if (gm) {
+        taskText = taskText.slice(gm[0].length).trim();
+        goalMode = true;
+        if (!taskText) {
+          this.active.delete(sid);
+          return this.out({ jsonrpc: "2.0", id: reqId, error: { code: -32602, message: "Usage: /goal <what should be achieved>" } });
+        }
+        continue;
+      }
+      const um = taskText.match(/^\s*\/ultracode\b[ \t]*/i);
+      if (um) {
+        taskText = taskText.slice(um[0].length).trim();
+        ultracodeCommand = true;
+        if (!taskText) {
+          this.active.delete(sid);
+          return this.out({ jsonrpc: "2.0", id: reqId, error: { code: -32602, message: "Usage: /ultracode <what should be built or audited>" } });
+        }
+        continue;
+      }
+      break;
+    }
+
+    const canonModel = models.canonical(s.modelId);
+    const hasActiveUltracode = Boolean(s.ultracodeState && s.ultracodeState.active);
+    const ultracodeEligibleModel = canonModel === "gemini-neon" || canonModel === "gemini-carbon";
+    const shouldRunUltracode =
+      hasActiveUltracode || ultracodeCommand || (Boolean(s.ultracode) && ultracodeEligibleModel);
+
+    if (shouldRunUltracode) {
+      let fallbackToDirect = false;
+      try {
+        const uc = await runUltracodeTurn({
+          robin: this.robin,
+          t3mcp: this._t3mcp(sid),
+          session: s,
+          rawText: text,
+          taskText,
+          goalMode,
+          ctl,
+          emitThought: onThought,
+          emitStatus,
+          emitToolStart: onToolStart,
+          emitTool: onTool,
+          emitPlan: onPlan,
+          log: this.log,
+          maxWaves: this.maxUltracodeWaves,
+        });
+        if (uc && uc.aborted) {
+          if (uc.ultracodeState && uc.ultracodeState.active) {
+            await cancelUltracodeTasks(uc.ultracodeState, this._t3mcp(sid), this.log).catch(() => {});
+            this.store.update(sid, { ultracodeState: uc.ultracodeState });
+          }
+          this.active.delete(sid);
+          return this.out({ jsonrpc: "2.0", id: reqId, result: { stopReason: "cancelled" } });
+        }
+        if (uc && uc.fallbackToDirect) {
+          fallbackToDirect = true;
+          if (uc.ultracodeConvId || uc.ultracodeUuid) {
+            this.store.update(sid, {
+              ultracodeConvId: uc.ultracodeConvId || s.ultracodeConvId,
+              ultracodeUuid: uc.ultracodeUuid || s.ultracodeUuid,
+            });
+          }
+        } else {
+          if (uc && uc.finalText) emitFinalText(uc.finalText);
+          const patch = {
+            ultracodeConvId: (uc && uc.ultracodeConvId) || s.ultracodeConvId,
+            ultracodeUuid: (uc && uc.ultracodeUuid) || s.ultracodeUuid,
+            ultracodeState: uc && uc.ultracodeState !== undefined ? uc.ultracodeState : s.ultracodeState,
+          };
+          if (uc && !uc.waitingForChildren) {
+            const hist = s.history || [];
+            const goalLabel = (uc.ultracodeState && uc.ultracodeState.userGoal) || stripHarnessBoilerplate(taskText).userPrompt || taskText;
+            hist.push(compactHistoryEntry(goalLabel, uc.finalText || ""));
+            patch.history = hist.slice(-24);
+            patch.title = s.title || goalLabel.replace(/\s+/g, " ").trim().slice(0, 80);
+          } else if (!s.title) {
+            const goalLabel = (uc && uc.ultracodeState && uc.ultracodeState.userGoal) || stripHarnessBoilerplate(taskText).userPrompt || taskText;
+            patch.title = goalLabel.replace(/\s+/g, " ").trim().slice(0, 80);
+          }
+          this.store.update(sid, patch);
+          this.active.delete(sid);
+          return this.out({ jsonrpc: "2.0", id: reqId, result: { stopReason: ctl.signal.aborted ? "cancelled" : "end_turn" } });
+        }
+      } catch (e) {
+        if (ctl.signal.aborted && s.ultracodeState && s.ultracodeState.active) {
+          await cancelUltracodeTasks(s.ultracodeState, this._t3mcp(sid), this.log).catch(() => {});
+          try { this.store.update(sid, { ultracodeState: s.ultracodeState }); } catch {}
+        }
+        this.active.delete(sid);
+        return this.out({ jsonrpc: "2.0", id: reqId, error: { code: -32000, message: String(e.message || e) } });
+      }
+      if (!fallbackToDirect) {
+        this.active.delete(sid);
+        return;
       }
     }
     const GOAL_PREAMBLE = `GOAL MODE

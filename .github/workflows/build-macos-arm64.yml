@@ -1,0 +1,130 @@
+name: Build macOS Apple Silicon (arm64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional existing GitHub Release tag (e.g. v2.0.3) to upload macOS assets to"
+        required: false
+        default: ""
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-arm64:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: gemini-local-mcp/package-lock.json
+
+      - name: Install dependencies
+        working-directory: gemini-local-mcp
+        run: npm ci
+
+      - name: Run unit & MCP self-tests natively on Apple Silicon macOS
+        working-directory: gemini-local-mcp
+        run: |
+          node test-neon-fixes.mjs
+          node servers/selftest.js
+
+      - name: Build Gravity Well macOS arm64 app bundle
+        working-directory: gemini-local-mcp
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          VER="$(node -p 'require("./package.json").version')"
+          echo "VER=$VER" >> "$GITHUB_ENV"
+          rm -rf dist-mac-arm64
+          npx electron-builder --mac dir --arm64 -c.directories.output=dist-mac-arm64
+
+          APP="dist-mac-arm64/mac-arm64/Gravity Well.app"
+          test -d "$APP"
+
+          # Ensure POSIX +x bits and LF line endings on bundled ACP launcher & scripts
+          perl -pi -e 's/\r\n/\n/g' "$APP/Contents/acp.sh"
+          chmod 755 \
+            "$APP/Contents/acp.sh" \
+            "$APP/Contents/Resources/app.asar.unpacked/acp-main.js" \
+            "$APP/Contents/Resources/app.asar.unpacked/servers/local.js"
+
+          # Ad-hoc sign the Apple Silicon bundle so macOS accepts arm64 Mach-O execution
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          lipo -info "$APP/Contents/MacOS/Gravity Well"
+          file "$APP/Contents/MacOS/Gravity Well"
+
+          # Smoke-test ACP initialize via packaged acp.sh (both system node and Electron-as-node)
+          INIT_OUT="$(printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}\n' | "$APP/Contents/acp.sh" 2>/dev/null | head -n 1)"
+          echo "ACP_INIT=$INIT_OUT"
+          echo "$INIT_OUT" | grep -q "\"version\":\"$VER\""
+
+          INIT_ELEC="$(printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}\n' | GLMCP_USE_ELECTRON_NODE=1 "$APP/Contents/acp.sh" 2>/dev/null | head -n 1)"
+          echo "ACP_INIT_ELECTRON=$INIT_ELEC"
+          echo "$INIT_ELEC" | grep -q "\"version\":\"$VER\""
+
+          # Package macOS .zip (preserving symlinks, xattrs, and code signatures)
+          mkdir -p dist-release
+          ZIP_OUT="dist-release/gravity-well-${VER}-mac-arm64.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$APP" "$ZIP_OUT"
+
+          # Package macOS .dmg with /Applications drag-drop link
+          DMG_STAGE="$(mktemp -d)"
+          cp -R "$APP" "$DMG_STAGE/"
+          ln -s /Applications "$DMG_STAGE/Applications"
+          DMG_OUT="dist-release/Gravity.Well.${VER}-mac-arm64.dmg"
+          hdiutil create -volname "Gravity Well ${VER}" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_OUT"
+          rm -rf "$DMG_STAGE"
+
+          (cd dist-release && shasum -a 256 "Gravity.Well.${VER}-mac-arm64.dmg" "gravity-well-${VER}-mac-arm64.zip" > SHA256SUMS-mac-arm64.txt)
+          cat dist-release/SHA256SUMS-mac-arm64.txt
+          ls -lh dist-release
+
+      - name: Upload macOS build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gravity-well-macos-arm64-${{ env.VER }}
+          path: gemini-local-mcp/dist-release/*
+
+      - name: Attach macOS arm64 assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ github.event.inputs.release_tag }}
+        run: |
+          TAG="${INPUT_TAG}"
+          if [ -z "$TAG" ] && [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          fi
+          if [ -z "$TAG" ]; then
+            echo "No release tag specified; skipping GitHub Release upload."
+            exit 0
+          fi
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG does not exist yet; skipping upload."
+            exit 0
+          fi
+          gh release upload "$TAG" \
+            "gemini-local-mcp/dist-release/Gravity.Well.${VER}-mac-arm64.dmg" \
+            "gemini-local-mcp/dist-release/gravity-well-${VER}-mac-arm64.zip" \
+            --clobber
+
+          # Merge macOS SHA-256 sums into the release's SHA256SUMS.txt if present
+          TMP_SUMS="$(mktemp)"
+          if gh release download "$TAG" -p "SHA256SUMS.txt" -O "$TMP_SUMS" 2>/dev/null; then
+            grep -v -E 'mac-arm64\.(dmg|zip)$' "$TMP_SUMS" > "${TMP_SUMS}.clean" || true
+            cat "${TMP_SUMS}.clean" "gemini-local-mcp/dist-release/SHA256SUMS-mac-arm64.txt" > SHA256SUMS.txt
+          else
+            cp "gemini-local-mcp/dist-release/SHA256SUMS-mac-arm64.txt" SHA256SUMS.txt
+          fi
+          gh release upload "$TAG" SHA256SUMS.txt --clobber
+          rm -f "$TMP_SUMS" "${TMP_SUMS}.clean" SHA256SUMS.txt
